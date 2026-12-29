@@ -1,0 +1,93 @@
+name: Android device check
+on:
+  push:
+    paths: ['.github/workflows/device-test.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Luma-Android
+          run-id: 52573051237
+          github-token: ${{ github.token }}
+      - name: Prepare isolated Android test
+        run: |
+          sha256sum app-debug.apk
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          if [ ! -w /dev/kvm ]; then sudo setfacl -m u:$USER:rw /dev/kvm; fi
+          cat > test.py <<'PY'
+          import subprocess as sp, time, re, xml.etree.ElementTree as ET, sys, os
+          pkg='kz.luma.cast.studio'
+          def cmd(*a): return sp.check_output(list(a),text=True,timeout=45).strip()
+          def sh(*a): return cmd('adb','shell',*map(str,a))
+          def ui():
+              for i in range(3):
+                  try:
+                      sh('uiautomator','dump','/sdcard/view.xml')
+                      tree=ET.fromstring(sh('cat','/sdcard/view.xml'))
+                      labels=[(n.get('text',''),n) for n in tree.iter('node') if n.get('text')]
+                      print('UI', [s[:70] for s,n in labels][:18],flush=True)
+                      return labels
+                  except Exception as e: time.sleep(1)
+              raise Exception('UI unavailable')
+          def tap(items,text):
+              for label,n in items:
+                  if text.lower() in label.lower():
+                      x,y,r,b=map(int,re.findall(r'\d+',n.get('bounds')))
+                      print('tap',label[:40],flush=True);sh('input','tap',(x+r)//2,(y+b)//2);time.sleep(2);return True
+              return False
+          def view():return sh('dumpsys','window','windows')
+          def run():
+              print(cmd('adb','install','-g','app-debug.apk'))
+              sh('wm','size','720x1280');sh('wm','density','300')
+              print(sh('am','start','-W','-n',pkg+'/kz.luma.cast.Studio'))
+              time.sleep(3)
+              assert tap(ui(),'Предпросмотр лица')
+              time.sleep(4);items=ui();assert tap(items,'Выключить камеру')
+              print('PASS preview start and stop',flush=True)
+              for _ in range(5):sh('input','swipe',620,1050,620,220,300);time.sleep(.5)
+              items=ui();assert tap(items,'Записать игру')
+              sh('cmd','statusbar','expand-notifications');time.sleep(2)
+              items=ui();assert tap(items,'записать игру') or tap(items,'Нажми после')
+              items=ui();assert tap(items,'start now') or tap(items,'начать') or tap(items,'start recording')
+              time.sleep(5);print('capture pid',sh('pidof',pkg),flush=True)
+              sh('am','start','-a','android.settings.SETTINGS');time.sleep(4)
+              sh('input','swipe',520,980,520,300,400);time.sleep(5)
+              sh('cmd','statusbar','expand-notifications');time.sleep(2)
+              items=ui();assert tap(items,'Остановить')
+              time.sleep(6)
+              path=sh('ls','/sdcard/Movies/Luma').splitlines()[-1]
+              print(cmd('adb','pull','/sdcard/Movies/Luma/'+path,'test.mp4'))
+              sh('cmd','statusbar','collapse');sh('am','start','-n',pkg+'/kz.luma.cast.Studio');time.sleep(2)
+              for _ in range(4):sh('input','swipe',620,1050,620,220,300);time.sleep(.5)
+              assert tap(ui(),'Смотреть последнюю');time.sleep(3);print('Playback',sh('pidof',pkg));ui()
+          try:run()
+          finally:
+              print('\n'.join(l for l in sh('logcat','-d','-t','2000').splitlines() if 'AndroidRuntime' in l or 'FATAL EXCEPTION' in l or 'E MediaCodec' in l)[-2600:])
+          PY
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-front emulated -camera-back none -noaudio
+          script: python3 -u test.py
+      - name: Inspect audio, video and overlay
+        if: always()
+        run: |
+          ffprobe -v error -show_entries stream=codec_name,width,height,duration test.mp4
+          ffmpeg -loglevel error -sseof -4 -i test.mp4 -frames:v 1 -f rawvideo -pix_fmt rgb24 frame.rgb
+          python3 - <<'PY'
+          a=open('frame.rgb','rb').read()
+          n=sum(1 for i in range(0,len(a),3) if 95<a[i]<170 and a[i+1]>195 and a[i+2]>165 and i//3%1280>900)
+          print('Mint colored pixels on right:',n)
+          assert n>300
+          PY
